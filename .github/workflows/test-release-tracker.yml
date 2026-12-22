@@ -1,0 +1,29 @@
+name: "Test release-tracker"
+
+on:
+  push:
+    paths:
+      - "release-tracker/**"
+      - ".github/workflows/test-release-tracker.yml"
+  pull_request:
+    paths:
+      - "release-tracker/**"
+      - ".github/workflows/test-release-tracker.yml"
+
+permissions:
+  contents: "read"
+
+jobs:
+  test:
+    runs-on: "ubuntu-slim"
+
+    steps:
+      - uses: "actions/checkout@v7"
+
+      - uses: "actions/setup-node@v7"
+        with:
+          node-version: "24"
+
+      - name: "Unit tests"
+        working-directory: "release-tracker"
+        run: "npm test"
