@@ -1,0 +1,8 @@
+{
+  "name": "release-tracker",
+  "private": true,
+  "description": "Posts a \"Delivered in release\" comment on the issues a merged PR names",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}
