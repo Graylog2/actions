@@ -10,6 +10,7 @@ const {
   parseTrackerComment,
   addDelivery,
   renderTrackerComment,
+  escapeHtml,
   TRACKER_MARKER,
 } = require('../src/lib');
 
@@ -128,8 +129,9 @@ describe('resolveIssueRef', () => {
       { owner: 'Graylog2', repo: 'graylog-plugin-enterprise', number: 16467 });
   });
 
-  it('refuses a ref with no owner, since the repo could be anywhere', () => {
-    assert.equal(resolveIssueRef('graylog-plugin-enterprise#16433', home), null);
+  it('puts a repo#N ref with no owner under the home owner', () => {
+    assert.deepEqual(resolveIssueRef('graylog-plugin-enterprise#16433', home),
+      { owner: 'Graylog2', repo: 'graylog-plugin-enterprise', number: 16433 });
   });
 
   it('refuses typos', () => {
@@ -144,13 +146,37 @@ describe('resolveIssueRef', () => {
 });
 
 describe('parseBackportSource', () => {
-  it('reads the original PR number from a backport body', () => {
-    assert.equal(parseBackportSource('Note: This is a backport of #28721 to `7.2`.\nOriginal author: @x'), 28721);
+  const home = { owner: 'Graylog2', repo: 'graylog2-server' };
+
+  it('reads the original PR number from the backport bot\'s body', () => {
+    assert.equal(parseBackportSource('Note: This is a backport of #28721 to `7.2`.\nOriginal author: @x', home), 28721);
+  });
+
+  it('reads a manual backport that names the PR with its repo', () => {
+    assert.equal(parseBackportSource('Backport of Graylog2/graylog2-server#28700 to the `7.2` branch.', home), 28700);
+  });
+
+  it('reads a manual backport that names the PR by number', () => {
+    assert.equal(parseBackportSource('## Description\nBackport of #28700 to 7.2', home), 28700);
+  });
+
+  it('refuses a manual backport of a PR in another repo', () => {
+    assert.equal(parseBackportSource('Backport of Graylog2/graylog-plugin-enterprise#1 to 7.2', home), null);
+  });
+
+  it('ignores a mention of a backport inside a sentence', () => {
+    assert.equal(parseBackportSource('Cleanup needed after the backport of #9 to 7.1', home), null);
   });
 
   it('returns null for a normal PR', () => {
-    assert.equal(parseBackportSource('## Description\nFixes #1'), null);
-    assert.equal(parseBackportSource(null), null);
+    assert.equal(parseBackportSource('## Description\nFixes #1', home), null);
+    assert.equal(parseBackportSource(null, home), null);
+  });
+});
+
+describe('escapeHtml', () => {
+  it('escapes markup so changelog text cannot add links to the job summary', () => {
+    assert.equal(escapeHtml('<a href="x">\'&\'</a>'), '&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;');
   });
 });
 

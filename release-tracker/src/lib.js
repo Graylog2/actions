@@ -5,10 +5,14 @@ const TRACKER_LABEL = 'Delivered in release';
 
 const SNAPSHOT_VERSION_RE = /^(\d+\.\d+\.\d+)-SNAPSHOT$/;
 const RELEASE_LINE_RE = /^- (\d+\.\d+\.\d+): (.+)$/;
-const BACKPORT_SOURCE_RE = /backport of #(\d+)/i;
+// The backport bot's first line, and the form people use for manual backports.
+// Both are anchored to the start of a line so a passing mention doesn't count.
+const BOT_BACKPORT_RE = /^Note: This is a backport of #(\d+) to\b/m;
+const MANUAL_BACKPORT_RE = /^Backport of (?:([\w.-]+)\/([\w.-]+))?#(\d+)\b/im;
 
 const BARE_ISSUE_RE = /^#?(\d+)$/;
 const FULL_ISSUE_RE = /^([\w.-]+)\/([\w.-]+)#(\d+)$/;
+const OWNERLESS_ISSUE_RE = /^([\w.-]+)#(\d+)$/;
 const ISSUE_URL_RE = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)\/?$/;
 
 // The key must start a line or follow the closing bracket or quote of the
@@ -50,8 +54,8 @@ function parseChangelogIssues(toml) {
 
 /**
  * Turns a ref from a changelog entry or a PR into {owner, repo, number}.
- * A bare number belongs to `home`. Returns null for anything else, including
- * "repo#N" with no owner.
+ * A bare number belongs to `home`, and "repo#N" to `home`'s owner.
+ * Returns null for anything else.
  */
 function resolveIssueRef(ref, home) {
   const text = String(ref ?? '').trim();
@@ -60,10 +64,15 @@ function resolveIssueRef(ref, home) {
   let number;
 
   const bare = text.match(BARE_ISSUE_RE);
+  const ownerless = text.match(OWNERLESS_ISSUE_RE);
   const full = text.match(FULL_ISSUE_RE) || text.match(ISSUE_URL_RE);
   if (bare) {
     ({ owner, repo } = home);
     number = Number(bare[1]);
+  } else if (ownerless) {
+    owner = home.owner;
+    repo = ownerless[1];
+    number = Number(ownerless[2]);
   } else if (full) {
     [, owner, repo] = full;
     number = Number(full[3]);
@@ -78,9 +87,26 @@ function formatRef({ owner, repo, number }) {
   return `${owner}/${repo}#${number}`;
 }
 
-function parseBackportSource(body) {
-  const match = (body || '').match(BACKPORT_SOURCE_RE);
-  return match ? Number(match[1]) : null;
+/** Returns the number of the PR in `home` that `body` says it backports, or null. */
+function parseBackportSource(body, home) {
+  const text = body || '';
+  const bot = text.match(BOT_BACKPORT_RE);
+  if (bot) {
+    return Number(bot[1]);
+  }
+  const manual = text.match(MANUAL_BACKPORT_RE);
+  if (!manual) {
+    return null;
+  }
+  const [, owner, repo, number] = manual;
+  const sameRepo = !owner || formatRef({ owner, repo, number }).toLowerCase() === formatRef({ ...home, number }).toLowerCase();
+  return sameRepo ? Number(number) : null;
+}
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
 }
 
 function compareReleasesNewestFirst(a, b) {
@@ -148,4 +174,5 @@ module.exports = {
   parseTrackerComment,
   addDelivery,
   renderTrackerComment,
+  escapeHtml,
 };

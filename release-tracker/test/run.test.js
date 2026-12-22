@@ -10,241 +10,399 @@ const OWNER = 'Graylog2';
 const SERVER = 'graylog2-server';
 const ENTERPRISE = 'graylog-plugin-enterprise';
 const MERGE_SHA = 'merge-sha-1';
+const MERGED_AT = '2026-12-22T10:00:00Z';
 
 const snapshotPom = (version) => `<project><artifactId>graylog-parent</artifactId><version>${version}</version></project>`;
+const added = (filename) => ({ filename, status: 'added' });
+const trackerComment = (...lines) => [TRACKER_MARKER, 'Delivered in release: x', '', ...lines].join('\n');
 
-function mergedPr({ number = 500, body = '', repo = SERVER, mergeSha = MERGE_SHA, merged = true } = {}) {
+function pushContext({ repo = SERVER, branch = 'master', sha = MERGE_SHA, event = 'push' } = {}) {
   return {
+    repo: { owner: OWNER, repo },
     payload: {
-      pull_request: {
-        number,
-        merged,
-        body,
-        merge_commit_sha: mergeSha,
-        base: { ref: 'master', repo: { name: repo, owner: { login: OWNER } } },
-      },
+      workflow_run: { event, head_sha: sha, head_branch: branch },
+      repository: { default_branch: 'master' },
     },
   };
 }
 
-function setup({ version = '7.3.0-SNAPSHOT', pr = {}, files = [], closing = [], changelogs = {} } = {}) {
+/** A repo where PR `number` was merged into `branch` as MERGE_SHA. */
+function setup({ version = '7.3.0-SNAPSHOT', repo = SERVER, number = 500, branch = 'master', body = '', files = [], closing = [], changelogs = {} } = {}) {
   const github = new FakeGitHub(BOT);
   const core = new FakeCore();
-  const context = mergedPr(pr);
-  const repo = pr.repo || SERVER;
-  const number = pr.number || 500;
   github.setFile(OWNER, repo, MERGE_SHA, 'pom.xml', snapshotPom(version));
-  github.addPull(OWNER, repo, number, { data: { body: pr.body || '', merge_commit_sha: MERGE_SHA }, files, closing });
+  github.addPull(OWNER, repo, number, {
+    data: { body, merged_at: MERGED_AT, merge_commit_sha: MERGE_SHA, base: { ref: branch } },
+    files,
+    closing,
+  });
   for (const [path, text] of Object.entries(changelogs)) {
     github.setFile(OWNER, repo, MERGE_SHA, path, text);
   }
-  return { github, core, context };
+  return { github, core, context: pushContext({ repo, branch }) };
 }
 
-const added = (filename) => ({ filename, status: 'added' });
-
-function bodiesByIssue(github) {
-  return Object.fromEntries(github.writes.map((w) => [w.issue.toLowerCase(), w.body]));
+/** Adds PR `number`, merged into master as `sha`, for a backport to point at. */
+function addOriginal(github, number, { sha = 'original-sha', files = [], closing = [], branch = 'master', merged = true } = {}) {
+  github.addPull(OWNER, SERVER, number, {
+    data: { merged_at: merged ? MERGED_AT : null, merge_commit_sha: sha, base: { ref: branch } },
+    files,
+    closing,
+  });
 }
 
-describe('run', () => {
+const runTracker = (env, options = {}) => run({ botLogin: BOT, dryRun: false, settleMs: 0, ...env, ...options });
+const writtenIssues = (github) => github.writes.filter((w) => w.type !== 'delete').map((w) => w.issue).sort();
+const commentBodies = (github, repo, number) => github.commentsOn(OWNER, repo, number).map((c) => c.body);
+
+describe('run: finding the merged PR', () => {
   it('comments on the issues from added changelog entries and closing refs, once each', async () => {
-    const { github, core, context } = setup({
+    const env = setup({
       files: [added('changelog/unreleased/pr-500.toml')],
       changelogs: { 'changelog/unreleased/pr-500.toml': `type = "f"\nissues = ["11", "Graylog2/graylog-plugin-enterprise#22"]` },
       closing: ['Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33'],
     });
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => [w.type, w.issue]).sort(), [
-      ['create', 'Graylog2/graylog-plugin-enterprise#22'],
-      ['create', 'Graylog2/graylog2-server#11'],
-      ['create', 'Graylog2/graylog2-server#33'],
-    ]);
-    assert.equal(github.writes[0].body,
-      `${TRACKER_MARKER}\nDelivered in release: 7.3.0\n\n- 7.3.0: Graylog2/graylog2-server#500`);
-    assert.deepEqual(core.failures, []);
+    assert.deepEqual(writtenIssues(env.github),
+      ['Graylog2/graylog-plugin-enterprise#22', 'Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33']);
+    assert.deepEqual(commentBodies(env.github, SERVER, 11),
+      [`${TRACKER_MARKER}\nDelivered in release: 7.3.0\n\n- 7.3.0: Graylog2/graylog2-server#500`]);
+    assert.deepEqual(env.core.failures, []);
+  });
+
+  it('does nothing for a push that no merged PR made', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.context = pushContext({ sha: 'direct-push-sha' });
+    env.github.addPull(OWNER, SERVER, 600, { data: { body: '' }, commits: ['direct-push-sha'] });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
+    assert.match(env.core.infos.join('\n'), /no merged PR/i);
+  });
+
+  it('ignores a PR merged into another branch that contains the pushed commit', async () => {
+    const env = setup({ branch: '7.2', closing: ['Graylog2/graylog2-server#33'] });
+    env.context = pushContext({ branch: 'master' });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
+  });
+
+  it('does nothing when the triggering workflow did not run for a push', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.context.payload.workflow_run.event = 'pull_request';
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
   });
 
   it('ignores changelog files the PR modified but did not add', async () => {
-    const { github, core, context } = setup({
+    const env = setup({
       files: [{ filename: 'changelog/unreleased/pr-1.toml', status: 'modified' }],
       changelogs: { 'changelog/unreleased/pr-1.toml': 'issues = ["11"]' },
       closing: ['Graylog2/graylog2-server#33'],
     });
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => w.issue), ['Graylog2/graylog2-server#33']);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#33']);
   });
 
   it('writes nothing and warns when the pom version is not a snapshot', async () => {
-    const { github, core, context } = setup({ version: '7.3.0', closing: ['Graylog2/graylog2-server#33'] });
+    const env = setup({ version: '7.3.0', closing: ['Graylog2/graylog2-server#33'] });
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
-    assert.match(core.warnings.join('\n'), /7\.3\.0/);
+    assert.deepEqual(env.github.writes, []);
+    assert.match(env.core.warnings.join('\n'), /7\.3\.0/);
   });
 
-  it('does nothing for a PR that was closed without merging', async () => {
-    const { github, core, context } = setup({ pr: { merged: false }, closing: ['Graylog2/graylog2-server#33'] });
+  it('reads the release from the enterprise pom, past its parent version', async () => {
+    const env = setup({ repo: ENTERPRISE, closing: ['Graylog2/graylog-plugin-enterprise#9'] });
+    env.github.setFile(OWNER, ENTERPRISE, MERGE_SHA, 'pom.xml',
+      '<project><parent><version>9.9.9-SNAPSHOT</version></parent><version>7.2.4-SNAPSHOT</version></project>');
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
+    assert.match(commentBodies(env.github, ENTERPRISE, 9)[0], /^- 7\.2\.4: Graylog2\/graylog-plugin-enterprise#500$/m);
   });
 
   it('logs and stops when the PR names no issues', async () => {
-    const { github, core, context } = setup();
+    const env = setup();
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
-    assert.match(core.infos.join('\n'), /no issues/i);
-    assert.deepEqual(core.failures, []);
+    assert.deepEqual(env.github.writes, []);
+    assert.match(env.core.infos.join('\n'), /no issues/i);
+    assert.deepEqual(env.core.failures, []);
   });
+
+  it('refuses to run without a bot login, which it needs to find its own comment', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+
+    await runTracker(env, { botLogin: '' });
+
+    assert.deepEqual(env.github.writes, []);
+    assert.equal(env.core.failures.length, 1);
+  });
+});
+
+describe('run: backports', () => {
+  const botBackportBody = 'Note: This is a backport of #500 to `7.1`.\nOriginal author: @x';
+
+  function backport(body, ownFiles = [], ownChangelogs = {}) {
+    const env = setup({ version: '7.1.14-SNAPSHOT', number: 501, branch: '7.1', body, files: ownFiles, changelogs: ownChangelogs });
+    addOriginal(env.github, 500, { files: [added('changelog/unreleased/pr-500.toml')], closing: ['Graylog2/graylog2-server#33'] });
+    env.github.setFile(OWNER, SERVER, 'original-sha', 'changelog/unreleased/pr-500.toml', 'issues = ["11"]');
+    return env;
+  }
 
   it('takes the issues of the original PR for a backport that names none, and lists the backport PR', async () => {
-    const { github, core, context } = setup({
-      version: '7.1.14-SNAPSHOT',
-      pr: { number: 501, body: 'Note: This is a backport of #500 to `7.1`.' },
-    });
-    github.addPull(OWNER, SERVER, 500, {
-      data: { merge_commit_sha: 'original-sha' },
-      files: [added('changelog/unreleased/pr-500.toml')],
-      closing: ['Graylog2/graylog2-server#33'],
-    });
-    github.setFile(OWNER, SERVER, 'original-sha', 'changelog/unreleased/pr-500.toml', 'issues = ["11"]');
+    const env = backport(botBackportBody);
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => w.issue).sort(), ['Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33']);
-    assert.match(github.writes[0].body, /^- 7\.1\.14: Graylog2\/graylog2-server#501$/m);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33']);
+    assert.match(commentBodies(env.github, SERVER, 33)[0], /^- 7\.1\.14: Graylog2\/graylog2-server#501$/m);
   });
 
-  it('adds a backport to the existing tracker comment instead of posting a second one', async () => {
-    const { github, core, context } = setup({
-      version: '7.1.14-SNAPSHOT',
-      pr: { number: 501 },
-      closing: ['Graylog2/graylog2-server#33'],
-    });
-    github.addComment(OWNER, SERVER, 33, {
-      login: BOT,
-      body: `${TRACKER_MARKER}\nDelivered in release: 7.3.0\n\n- 7.3.0: Graylog2/graylog2-server#500`,
-    });
+  it('recognises a manual backport', async () => {
+    const env = backport('Backport of Graylog2/graylog2-server#500 to the `7.1` branch.');
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.equal(github.writes.length, 1);
-    assert.equal(github.writes[0].type, 'update');
-    assert.equal(github.writes[0].body, [
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33']);
+  });
+
+  it('falls back to the original PR when the backport names only refs that cannot be resolved', async () => {
+    const env = backport(botBackportBody, [added('changelog/unreleased/pr-500.toml')],
+      { 'changelog/unreleased/pr-500.toml': 'issues = [""]' });
+
+    await runTracker(env);
+
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#11', 'Graylog2/graylog2-server#33']);
+  });
+
+  it('ignores backport text on a PR merged into the default branch', async () => {
+    const env = setup({ number: 502, body: botBackportBody });
+    addOriginal(env.github, 500, { closing: ['Graylog2/graylog2-server#33'] });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
+  });
+
+  it('refuses a backport source that was not merged into the default branch', async () => {
+    const env = setup({ version: '7.1.14-SNAPSHOT', number: 501, branch: '7.1', body: botBackportBody });
+    addOriginal(env.github, 500, { branch: '7.2', closing: ['Graylog2/graylog2-server#33'] });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
+    assert.match(env.core.warnings.join('\n'), /#500/);
+  });
+
+  it('refuses a backport source that was never merged', async () => {
+    const env = setup({ version: '7.1.14-SNAPSHOT', number: 501, branch: '7.1', body: botBackportBody });
+    addOriginal(env.github, 500, { merged: false, closing: ['Graylog2/graylog2-server#33'] });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes, []);
+  });
+});
+
+describe('run: writing the comment', () => {
+  it('adds a release to the existing tracker comment instead of posting a second one', async () => {
+    const env = setup({ version: '7.1.14-SNAPSHOT', number: 501, branch: '7.1', closing: ['Graylog2/graylog2-server#33'] });
+    env.github.addComment(OWNER, SERVER, 33, { login: BOT, body: trackerComment('- 7.3.0: Graylog2/graylog2-server#500') });
+
+    await runTracker(env);
+
+    assert.deepEqual(env.github.writes.map((w) => w.type), ['update']);
+    assert.deepEqual(commentBodies(env.github, SERVER, 33), [[
       TRACKER_MARKER,
       'Delivered in release: 7.3.0, 7.1.14',
       '',
       '- 7.3.0: Graylog2/graylog2-server#500',
       '- 7.1.14: Graylog2/graylog2-server#501',
-    ].join('\n'));
+    ].join('\n')]);
   });
 
   it('writes nothing on a re-run', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#33'] });
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
-    github.writes.length = 0;
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    await runTracker(env);
+    env.github.writes.length = 0;
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    const results = await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
-    assert.equal(github.commentsOn(OWNER, SERVER, 33).length, 1);
+    assert.deepEqual(env.github.writes, []);
+    assert.equal(results[0].result, 'unchanged');
   });
 
   it('does not take over a marker comment that someone other than the bot wrote', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#33'] });
-    github.addComment(OWNER, SERVER, 33, {
-      login: 'someone',
-      body: `${TRACKER_MARKER}\nDelivered in release: 1.0.0\n\n- 1.0.0: Graylog2/graylog2-server#1`,
-    });
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.github.addComment(OWNER, SERVER, 33, { login: 'someone', body: trackerComment('- 1.0.0: Graylog2/graylog2-server#1') });
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.equal(github.writes.length, 1);
-    assert.equal(github.writes[0].type, 'create');
-    assert.doesNotMatch(github.writes[0].body, /1\.0\.0/);
+    assert.deepEqual(env.github.writes.map((w) => w.type), ['create']);
+    assert.doesNotMatch(env.github.writes[0].body, /1\.0\.0/);
   });
 
-  it('writes nothing in dry-run, but logs what it would write', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#33'] });
+  it('merges duplicate tracker comments into the oldest and deletes the rest', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.github.addComment(OWNER, SERVER, 33, { login: BOT, body: trackerComment('- 7.1.14: Graylog2/graylog2-server#1') });
+    env.github.addComment(OWNER, SERVER, 33, { login: BOT, body: trackerComment('- 7.3.0: Graylog2/graylog-plugin-enterprise#2') });
 
-    const results = await run({ github, context, core, botLogin: BOT, dryRun: true });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
-    assert.deepEqual(results.map((r) => [r.issue, r.result]), [['Graylog2/graylog2-server#33', 'would create']]);
-    assert.match(core.infos.join('\n'), /Delivered in release: 7\.3\.0/);
+    assert.deepEqual(commentBodies(env.github, SERVER, 33), [[
+      TRACKER_MARKER,
+      'Delivered in release: 7.3.0, 7.1.14',
+      '',
+      '- 7.3.0: Graylog2/graylog-plugin-enterprise#2, Graylog2/graylog2-server#500',
+      '- 7.1.14: Graylog2/graylog2-server#1',
+    ].join('\n')]);
   });
 
+  it('restores its line when a concurrent run overwrites the comment', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    let overwritten = false;
+    env.github.afterWrite = async (write) => {
+      if (!overwritten && write.type === 'create') {
+        overwritten = true;
+        const [comment] = env.github.commentsOn(OWNER, SERVER, 33);
+        comment.body = trackerComment('- 7.1.14: Graylog2/graylog2-server#501');
+      }
+    };
+
+    const results = await runTracker(env);
+
+    assert.match(commentBodies(env.github, SERVER, 33)[0], /^Delivered in release: 7\.3\.0, 7\.1\.14$/m);
+    assert.equal(results[0].result, 'created');
+  });
+
+  it('fails an issue whose comment keeps changing', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.github.afterWrite = async () => {
+      const [comment] = env.github.commentsOn(OWNER, SERVER, 33);
+      comment.body = trackerComment('- 1.0.0: Graylog2/graylog2-server#1');
+    };
+
+    const results = await runTracker(env);
+
+    assert.equal(results[0].result, 'failed');
+    assert.equal(env.core.failures.length, 1);
+  });
+
+  it('writes nothing in dry-run, and logs the line it would add but not the comment', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#33'] });
+    env.github.addComment(OWNER, SERVER, 33, { login: BOT, body: trackerComment('- 7.1.14: Graylog2/graylog-plugin-enterprise#9') });
+
+    const results = await runTracker(env, { dryRun: true });
+
+    assert.deepEqual(env.github.writes, []);
+    assert.deepEqual(results.map((r) => [r.issue, r.result]), [['Graylog2/graylog2-server#33', 'would update']]);
+    const log = env.core.infos.join('\n');
+    assert.match(log, /7\.3\.0: Graylog2\/graylog2-server#500/);
+    assert.doesNotMatch(log, /graylog-plugin-enterprise#9/);
+  });
+});
+
+describe('run: failures', () => {
   it('skips refs it cannot resolve, with a warning', async () => {
-    const { github, core, context } = setup({
+    const env = setup({
       files: [added('changelog/unreleased/pr-500.toml')],
-      changelogs: { 'changelog/unreleased/pr-500.toml': 'issues = ["graylog-plugin-integrations#954", "12"]' },
+      changelogs: { 'changelog/unreleased/pr-500.toml': 'issues = ["12a", "12"]' },
     });
 
-    const results = await run({ github, context, core, botLogin: BOT, dryRun: false });
+    const results = await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => w.issue), ['Graylog2/graylog2-server#12']);
-    assert.ok(results.some((r) => r.issue === 'graylog-plugin-integrations#954' && r.result === 'skipped'));
-    assert.match(core.warnings.join('\n'), /graylog-plugin-integrations#954/);
-    assert.deepEqual(core.failures, []);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#12']);
+    assert.ok(results.some((r) => r.issue === '12a' && r.result === 'skipped'));
+    assert.match(env.core.warnings.join('\n'), /12a/);
+    assert.deepEqual(env.core.failures, []);
   });
 
   it('skips an issue in a repo the App cannot reach, and still writes the others', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/support#1', 'Graylog2/graylog2-server#33'] });
-    github.failOn(OWNER, 'support', 1, 404);
+    const env = setup({ closing: ['Graylog2/support#1', 'Graylog2/graylog2-server#33'] });
+    env.github.failOn(OWNER, 'support', 1, 404);
 
-    const results = await run({ github, context, core, botLogin: BOT, dryRun: false });
+    const results = await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => w.issue), ['Graylog2/graylog2-server#33']);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#33']);
     assert.equal(results.find((r) => r.issue === 'Graylog2/support#1').result, 'skipped');
-    assert.deepEqual(core.failures, []);
+    assert.deepEqual(env.core.failures, []);
   });
 
-  it('fails the job after writing the other issues when a write fails unexpectedly', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#1', 'Graylog2/graylog2-server#33'] });
-    github.failOn(OWNER, SERVER, 1, 500);
+  it('fails the job, after writing the other issues, when a write fails unexpectedly', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#1', 'Graylog2/graylog2-server#33'] });
+    env.github.failOn(OWNER, SERVER, 1, 500, { on: 'write' });
 
-    const results = await run({ github, context, core, botLogin: BOT, dryRun: false });
+    const results = await runTracker(env);
 
-    assert.deepEqual(github.writes.map((w) => w.issue), ['Graylog2/graylog2-server#33']);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#33']);
     assert.equal(results.find((r) => r.issue === 'Graylog2/graylog2-server#1').result, 'failed');
-    assert.equal(core.failures.length, 1);
+    assert.equal(env.core.failures.length, 1);
   });
 
-  it('writes a summary table with one row per issue', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#33'] });
+  it('fails the job on a rate limit instead of taking it for a missing App', async () => {
+    const env = setup({ closing: ['Graylog2/graylog2-server#1'] });
+    env.github.failOn(OWNER, SERVER, 1, 403, { message: 'You have exceeded a secondary rate limit.' });
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    const results = await runTracker(env);
 
-    const [table] = core.summaryTables;
-    assert.equal(table.length, 2);
-    assert.deepEqual(table[1].slice(0, 2), ['Graylog2/graylog2-server#33', 'created']);
+    assert.equal(results[0].result, 'failed');
+    assert.equal(env.core.failures.length, 1);
   });
 
-  it('refuses to run without a bot login, which it needs to find its own comment', async () => {
-    const { github, core, context } = setup({ closing: ['Graylog2/graylog2-server#33'] });
+  it('still writes the changelog issues when the closing references cannot be read', async () => {
+    const env = setup({
+      files: [added('changelog/unreleased/pr-500.toml')],
+      changelogs: { 'changelog/unreleased/pr-500.toml': 'issues = ["12"]' },
+    });
+    env.github.graphqlFailure = { message: 'Could not resolve to a Repository', data: null };
 
-    await run({ github, context, core, botLogin: '', dryRun: false });
+    await runTracker(env);
 
-    assert.deepEqual(github.writes, []);
-    assert.equal(core.failures.length, 1);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#12']);
+    assert.match(env.core.warnings.join('\n'), /closing references/);
   });
 
-  it('reads the release from the enterprise pom, past its parent version', async () => {
-    const { github, core, context } = setup({ pr: { repo: ENTERPRISE }, closing: ['Graylog2/graylog-plugin-enterprise#9'] });
-    github.setFile(OWNER, ENTERPRISE, MERGE_SHA, 'pom.xml',
-      '<project><parent><version>9.9.9-SNAPSHOT</version></parent><version>7.2.4-SNAPSHOT</version></project>');
+  it('uses the closing references GraphQL returned alongside an error, and skips null ones', async () => {
+    const env = setup();
+    env.github.graphqlFailure = {
+      message: 'Could not resolve to a Repository',
+      data: { repository: { pullRequest: { closingIssuesReferences: { nodes: [
+        null,
+        { number: 33, repository: { nameWithOwner: 'Graylog2/graylog2-server' } },
+      ] } } } },
+    };
 
-    await run({ github, context, core, botLogin: BOT, dryRun: false });
+    await runTracker(env);
 
-    assert.match(bodiesByIssue(github)['graylog2/graylog-plugin-enterprise#9'], /^- 7\.2\.4: Graylog2\/graylog-plugin-enterprise#500$/m);
+    assert.deepEqual(writtenIssues(env.github), ['Graylog2/graylog2-server#33']);
+  });
+
+  it('writes a summary table with one row per issue, escaping changelog text', async () => {
+    const env = setup({
+      files: [added('changelog/unreleased/pr-500.toml')],
+      changelogs: { 'changelog/unreleased/pr-500.toml': 'issues = ["<a href=https://example.com>x</a>", "33"]' },
+    });
+
+    await runTracker(env);
+
+    const [table] = env.core.summaryTables;
+    assert.equal(table.length, 3);
+    assert.deepEqual(table[2].slice(0, 2), ['Graylog2/graylog2-server#33', 'created']);
+    const cells = JSON.stringify(table) + env.core.summaryRaw.join('');
+    assert.doesNotMatch(cells, /<a /);
+    assert.match(cells, /&lt;a href=https:\/\/example\.com&gt;/);
   });
 });

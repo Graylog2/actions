@@ -2,7 +2,8 @@ Release Tracker Action
 ======================
 
 The "release-tracker" action is a [composite action](https://docs.github.com/en/actions/creating-actions/creating-a-composite-action)
-that runs when a PR merges. It posts one comment on each issue the PR names, saying which release delivers it:
+that runs when a PR merges into `master` or a version branch. It posts one comment on each issue the PR names,
+saying which release delivers it:
 
 ```markdown
 <!-- release-tracker -->
@@ -17,48 +18,63 @@ A re-run of the job changes nothing.
 
 ## How it works
 
-1. **Release.** It reads the project's own `<version>` from `pom.xml` at the merge commit. If the version is
+1. **Merged PR.** The caller runs on `workflow_run`, after a workflow that every branch already runs on push.
+   The action finds the PR that was merged as the pushed commit, into the pushed branch. A push that no PR
+   merge made, such as a release commit, is ignored.
+2. **Release.** It reads the project's own `<version>` from `pom.xml` at the merge commit. If the version is
    `X.Y.Z-SNAPSHOT`, the release is `X.Y.Z`. Any other version means the merge landed on a release commit,
    so it logs a warning and writes nothing.
-2. **Issues.** It collects the issues from two places:
-   - the `issues` of the `changelog/unreleased/*.toml` files the PR **added** (a bare `N` means the PR's own repo);
+3. **Issues.** It collects the issues from two places:
+   - the `issues` of the `changelog/unreleased/*.toml` files the PR **added**. A bare `N` means the PR's own
+     repo, and `repo#N` means a repo of the same owner;
    - the PR's closing references (`Fixes #N`).
 
-   If both are empty and the PR body says `backport of #N`, it uses the issues of PR #N.
-3. **Write.** For each issue, it finds the comment that starts with `<!-- release-tracker -->` and that
-   `bot-login` wrote, adds the release and the PR, and creates or updates the comment. Refs it cannot resolve,
-   and issues in repos the token cannot reach, are skipped with a warning. Any other failure fails the job
-   after every issue has been tried.
-4. **Summary.** It writes a job summary with one row per issue.
+   If none of those resolve and the PR is a backport, it uses the issues of the original PR. A backport is a
+   PR into a branch other than the default branch whose body has a line starting `Note: This is a backport
+   of #N to` (from the backport bot) or `Backport of #N` / `Backport of owner/repo#N` (same repo). PR #N must
+   have been merged into the default branch.
+4. **Write.** For each issue, it reads every comment that starts with `<!-- release-tracker -->` and that
+   `bot-login` wrote, adds the release and the PR, and writes the result to the oldest of them, deleting the
+   others. Runs in the server and enterprise repos can write to the same issue at once, so after writing it
+   waits 10 seconds, reads the comment again, and repairs it if another run changed it. It gives up on an
+   issue after three writes.
 
-The action never checks out or runs code from the PR. It reads files through the API at the merge commit.
+   Refs it cannot resolve, and issues in repos the token cannot reach, are skipped with a warning. Any other
+   failure, including a rate limit, fails the job after every issue has been tried.
+5. **Summary.** It writes a job summary with one row per issue. In dry-run, the log shows the line it would
+   add to each issue, not the whole comment, because a comment can name PRs in private repos.
+
+The action never checks out or runs code. It reads files through the API at the merge commit, which is
+already on a protected branch.
 
 ## Usage
 
-Add the following workflow to `.github/workflows/release-tracker.yml` in your repository.
+Add the following workflow to `.github/workflows/release-tracker.yml` on the repository's **default branch
+only**. `workflow_run` always runs the default branch's copy of the workflow, for pushes to any branch, so
+version branches don't need a copy.
 
 ```yaml
 name: "Release Tracker"
 
-# pull_request_target, so that merged fork PRs also get the App secrets.
-# This is safe only because no step checks out or runs code from the PR:
-# do NOT add actions/checkout to this workflow.
+# Runs after "Request a dispatched main branch build" starts for a push. That
+# workflow already exists on master and every version branch; a pull_request
+# trigger would need this file on every version branch instead. If that
+# workflow is renamed, update the name here, or the tracker silently stops.
 on:
-  pull_request_target:
-    types: ["closed"]
+  workflow_run:
+    workflows: ["Request a dispatched main branch build"]
+    types: ["requested"]
     branches: ["master", "[0-9]+.[0-9]+"]
 
 permissions: {}
 
-# Runs in one repo wait for each other, so two backports merged together
-# don't overwrite each other's edit of the same comment.
-concurrency:
-  group: "release-tracker"
-  cancel-in-progress: false
+# No concurrency group: GitHub keeps only one pending run per group and
+# cancels the rest, which would drop merges. The action repairs concurrent
+# edits of a comment itself.
 
 jobs:
   track:
-    if: "github.event.pull_request.merged == true"
+    if: "github.event.workflow_run.event == 'push'"
     runs-on: "ubuntu-slim"
 
     steps:
@@ -69,6 +85,9 @@ jobs:
           private-key: "${{ secrets.ISSUE_GUARD_PRIVATE_KEY }}"
           owner: "Graylog2"
           # No repositories list: the App's installations decide where comments go.
+          permission-issues: "write"
+          permission-contents: "read"
+          permission-pull-requests: "read"
 
       - uses: "Graylog2/actions/release-tracker@main"
         with:
@@ -82,8 +101,8 @@ jobs:
 ### Inputs
 
 - `github-token` (required): A token that can read the PR's repo and write issue comments in every repo the
-  PR's issues live in. Use a GitHub App installation token; the App needs Issues read/write, Contents read
-  and Pull requests read.
+  PR's issues live in. Use a GitHub App installation token with Issues read/write, Contents read and Pull
+  requests read.
 - `bot-login` (required): The login the token comments as, such as `my-app[bot]`. Only comments by this
   user are updated, so nobody else can plant a tracker comment.
 - `dry-run` (default `false`): If `true`, log the comments it would write and write nothing.

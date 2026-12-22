@@ -1,12 +1,16 @@
 // An in-memory stand-in for the parts of the github-script `github` and `core`
 // objects the tracker uses.
 
-function httpError(status, message) {
-  return Object.assign(new Error(message), { status });
+function httpError(status, message, headers = {}) {
+  return Object.assign(new Error(message), { status, response: { status, headers, data: { message } } });
 }
 
 function repoKey(owner, repo) {
   return `${owner}/${repo}`.toLowerCase();
+}
+
+function issueKey(owner, repo, number) {
+  return `${repoKey(owner, repo)}#${number}`;
 }
 
 class FakeGitHub {
@@ -16,17 +20,29 @@ class FakeGitHub {
     this.pulls = new Map();
     this.comments = new Map();
     this.failures = new Map();
+    this.graphqlFailure = null;
+    this.afterWrite = null;
     this.writes = [];
     this.nextCommentId = 1000;
 
     this.rest = {
       repos: {
-        getContent: async ({ owner, repo, path, ref }) => {
+        getContent: async ({ owner, repo, path, ref, mediaType }) => {
           const text = this.files.get(`${repoKey(owner, repo)}@${ref}:${path}`);
           if (text === undefined) {
             throw httpError(404, `Not Found: ${path}@${ref}`);
           }
-          return { data: { content: Buffer.from(text).toString('base64'), encoding: 'base64' } };
+          // Like the real API for files over 1 MB: only the raw format has the content.
+          if (mediaType?.format !== 'raw') {
+            return { data: { content: '', encoding: 'none' } };
+          }
+          return { data: text };
+        },
+        listPullRequestsAssociatedWithCommit: async ({ owner, repo, commit_sha }) => {
+          const data = [...this.pulls.values()]
+            .filter((pr) => pr.repoKey === repoKey(owner, repo) && pr.commits.includes(commit_sha))
+            .map((pr) => pr.data);
+          return { data };
         },
       },
       pulls: {
@@ -44,25 +60,28 @@ class FakeGitHub {
       },
       issues: {
         listComments: async ({ owner, repo, issue_number }) => {
-          this.failIfAsked(owner, repo, issue_number);
-          return { data: this.commentsOn(owner, repo, issue_number).map((c) => ({ ...c })) };
+          this.failIfAsked(owner, repo, issue_number, 'list');
+          return { data: this.commentsOn(owner, repo, issue_number).map((c) => ({ ...c, user: { ...c.user } })) };
         },
         createComment: async ({ owner, repo, issue_number, body }) => {
+          this.failIfAsked(owner, repo, issue_number, 'write');
           const comment = { id: this.nextCommentId++, body, user: { login: this.botLogin } };
           this.commentsOn(owner, repo, issue_number).push(comment);
-          this.writes.push({ type: 'create', issue: `${owner}/${repo}#${issue_number}`, body });
+          await this.recordWrite({ type: 'create', issue: `${owner}/${repo}#${issue_number}`, body });
           return { data: comment };
         },
         updateComment: async ({ owner, repo, comment_id, body }) => {
-          for (const [key, list] of this.comments) {
-            const comment = list.find((c) => c.id === comment_id);
-            if (comment && key.startsWith(`${repoKey(owner, repo)}#`)) {
-              comment.body = body;
-              this.writes.push({ type: 'update', issue: key, commentId: comment_id, body });
-              return { data: comment };
-            }
-          }
-          throw httpError(404, `No comment ${comment_id}`);
+          const [key, comment] = this.findComment(owner, repo, comment_id);
+          comment.body = body;
+          await this.recordWrite({ type: 'update', issue: key, commentId: comment_id, body });
+          return { data: comment };
+        },
+        deleteComment: async ({ owner, repo, comment_id }) => {
+          const [key, comment] = this.findComment(owner, repo, comment_id);
+          const list = this.comments.get(key);
+          list.splice(list.indexOf(comment), 1);
+          await this.recordWrite({ type: 'delete', issue: key, commentId: comment_id });
+          return { data: {} };
         },
       },
     };
@@ -73,6 +92,9 @@ class FakeGitHub {
   }
 
   async graphql(query, { owner, repo, number }) {
+    if (this.graphqlFailure) {
+      throw Object.assign(new Error(this.graphqlFailure.message), { data: this.graphqlFailure.data });
+    }
     const pr = this.pulls.get(`${repoKey(owner, repo)}#${number}`);
     const nodes = (pr?.closing || []).map((ref) => {
       const [nameWithOwner, n] = ref.split('#');
@@ -81,12 +103,39 @@ class FakeGitHub {
     return { repository: { pullRequest: { closingIssuesReferences: { nodes } } } };
   }
 
+  async recordWrite(write) {
+    this.writes.push(write);
+    if (this.afterWrite) {
+      await this.afterWrite(write);
+    }
+  }
+
+  findComment(owner, repo, commentId) {
+    for (const [key, list] of this.comments) {
+      const comment = list.find((c) => c.id === commentId);
+      if (comment && key.startsWith(`${repoKey(owner, repo)}#`)) {
+        return [key, comment];
+      }
+    }
+    throw httpError(404, `No comment ${commentId}`);
+  }
+
   setFile(owner, repo, ref, path, text) {
     this.files.set(`${repoKey(owner, repo)}@${ref}:${path}`, text);
   }
 
-  addPull(owner, repo, number, { data = {}, files = [], closing = [] }) {
-    this.pulls.set(`${repoKey(owner, repo)}#${number}`, { data: { number, ...data }, files, closing });
+  /**
+   * Adds a PR. A merged PR is associated with its merge commit; `commits`
+   * adds other commits it contains, as the real API does for open PRs.
+   */
+  addPull(owner, repo, number, { data = {}, files = [], closing = [], commits = [] }) {
+    const prData = { number, body: '', merged_at: null, merge_commit_sha: null, base: { ref: 'master' }, ...data };
+    const associated = [...commits];
+    if (prData.merged_at && prData.merge_commit_sha) {
+      associated.push(prData.merge_commit_sha);
+    }
+    this.pulls.set(`${repoKey(owner, repo)}#${number}`,
+      { repoKey: repoKey(owner, repo), data: prData, files, closing, commits: associated });
   }
 
   addComment(owner, repo, issueNumber, { login, body }) {
@@ -94,21 +143,22 @@ class FakeGitHub {
   }
 
   commentsOn(owner, repo, issueNumber) {
-    const key = `${repoKey(owner, repo)}#${issueNumber}`;
+    const key = issueKey(owner, repo, issueNumber);
     if (!this.comments.has(key)) {
       this.comments.set(key, []);
     }
     return this.comments.get(key);
   }
 
-  failOn(owner, repo, issueNumber, status) {
-    this.failures.set(`${repoKey(owner, repo)}#${issueNumber}`, status);
+  /** Makes listing (`on: 'list'`) or writing (`on: 'write'`) comments on an issue fail. */
+  failOn(owner, repo, issueNumber, status, { on = 'list', message = `HTTP ${status}`, headers = {} } = {}) {
+    this.failures.set(`${issueKey(owner, repo, issueNumber)}:${on}`, { status, message, headers });
   }
 
-  failIfAsked(owner, repo, issueNumber) {
-    const status = this.failures.get(`${repoKey(owner, repo)}#${issueNumber}`);
-    if (status) {
-      throw httpError(status, `HTTP ${status}`);
+  failIfAsked(owner, repo, issueNumber, on) {
+    const failure = this.failures.get(`${issueKey(owner, repo, issueNumber)}:${on}`);
+    if (failure) {
+      throw httpError(failure.status, failure.message, failure.headers);
     }
   }
 }
@@ -119,9 +169,13 @@ class FakeCore {
     this.warnings = [];
     this.failures = [];
     this.summaryTables = [];
+    this.summaryRaw = [];
     const summary = {
       addHeading: () => summary,
-      addRaw: () => summary,
+      addRaw: (text) => {
+        this.summaryRaw.push(text);
+        return summary;
+      },
       addTable: (rows) => {
         this.summaryTables.push(rows);
         return summary;
