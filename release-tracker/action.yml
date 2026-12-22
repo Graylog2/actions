@@ -6,6 +6,10 @@ inputs:
   github-token:
     description: "Token that can read the PR's repo and write comments on the issues' repos (a GitHub App installation token)"
     required: true
+  actions-token:
+    description: "Token that can list this repo's workflow runs (\"actions: read\"), used to find every commit of the push. The App token often lacks that permission."
+    required: false
+    default: "${{ github.token }}"
   bot-login:
     description: "Login of the user the token comments as, such as \"my-app[bot]\". Only that user's comments are updated."
     required: true
@@ -23,6 +27,7 @@ runs:
         RELEASE_TRACKER_DIR: "${{ github.action_path }}"
         RELEASE_TRACKER_BOT_LOGIN: "${{ inputs.bot-login }}"
         RELEASE_TRACKER_DRY_RUN: "${{ inputs.dry-run }}"
+        RELEASE_TRACKER_ACTIONS_TOKEN: "${{ inputs.actions-token }}"
       with:
         github-token: "${{ inputs.github-token }}"
         script: |
@@ -30,6 +35,7 @@ runs:
           const { run } = require(path.join(process.env.RELEASE_TRACKER_DIR, 'src', 'run.js'));
           await run({
             github,
+            actionsGithub: getOctokit(process.env.RELEASE_TRACKER_ACTIONS_TOKEN),
             context,
             core,
             botLogin: process.env.RELEASE_TRACKER_BOT_LOGIN,

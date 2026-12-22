@@ -21,7 +21,12 @@ class FakeGitHub {
     this.comments = new Map();
     this.failures = new Map();
     this.graphqlFailure = null;
+    this.beforeWrite = null;
     this.afterWrite = null;
+    this.installedRepos = ['Graylog2/graylog2-server', 'Graylog2/graylog-plugin-enterprise'];
+    this.workflowRuns = [];
+    this.comparisons = new Map();
+    this.branches = new Set();
     this.writes = [];
     this.nextCommentId = 1000;
 
@@ -38,12 +43,37 @@ class FakeGitHub {
           }
           return { data: text };
         },
+        compareCommitsWithBasehead: async ({ owner, repo, basehead }) => {
+          const comparison = this.comparisons.get(`${repoKey(owner, repo)}:${basehead}`);
+          if (!comparison) {
+            throw httpError(404, `No comparison ${basehead}`);
+          }
+          return { data: comparison };
+        },
+        getBranch: async ({ owner, repo, branch }) => {
+          if (!this.branches.has(`${repoKey(owner, repo)}:${branch}`)) {
+            throw httpError(404, 'Branch not found');
+          }
+          return { data: { name: branch } };
+        },
         listPullRequestsAssociatedWithCommit: async ({ owner, repo, commit_sha }) => {
           const data = [...this.pulls.values()]
             .filter((pr) => pr.repoKey === repoKey(owner, repo) && pr.commits.includes(commit_sha))
             .map((pr) => pr.data);
           return { data };
         },
+      },
+      actions: {
+        listWorkflowRuns: async ({ owner, repo, workflow_id, branch, event }) => {
+          const workflow_runs = this.workflowRuns.filter((r) => r.repoKey === repoKey(owner, repo) &&
+            r.workflow_id === workflow_id && r.head_branch === branch && r.event === event);
+          return { data: { total_count: workflow_runs.length, workflow_runs } };
+        },
+      },
+      apps: {
+        listReposAccessibleToInstallation: async () => ({
+          data: this.installedRepos.map((fullName) => ({ full_name: fullName })),
+        }),
       },
       pulls: {
         get: async ({ owner, repo, pull_number }) => {
@@ -65,18 +95,21 @@ class FakeGitHub {
         },
         createComment: async ({ owner, repo, issue_number, body }) => {
           this.failIfAsked(owner, repo, issue_number, 'write');
+          await this.beforeWrite?.({ type: 'create', issue: `${owner}/${repo}#${issue_number}` });
           const comment = { id: this.nextCommentId++, body, user: { login: this.botLogin } };
           this.commentsOn(owner, repo, issue_number).push(comment);
           await this.recordWrite({ type: 'create', issue: `${owner}/${repo}#${issue_number}`, body });
           return { data: comment };
         },
         updateComment: async ({ owner, repo, comment_id, body }) => {
+          await this.beforeWrite?.({ type: 'update', commentId: comment_id });
           const [key, comment] = this.findComment(owner, repo, comment_id);
           comment.body = body;
           await this.recordWrite({ type: 'update', issue: key, commentId: comment_id, body });
           return { data: comment };
         },
         deleteComment: async ({ owner, repo, comment_id }) => {
+          await this.beforeWrite?.({ type: 'delete', commentId: comment_id });
           const [key, comment] = this.findComment(owner, repo, comment_id);
           const list = this.comments.get(key);
           list.splice(list.indexOf(comment), 1);
@@ -118,6 +151,21 @@ class FakeGitHub {
       }
     }
     throw httpError(404, `No comment ${commentId}`);
+  }
+
+  /** Records a run of the triggering workflow, as listWorkflowRuns returns it. */
+  addWorkflowRun(owner, repo, run) {
+    this.workflowRuns.push({ repoKey: repoKey(owner, repo), event: 'push', ...run });
+  }
+
+  /** Makes compare(base...head) return `commits` (oldest first) with `status`. */
+  setComparison(owner, repo, base, head, commits, status = 'ahead') {
+    this.comparisons.set(`${repoKey(owner, repo)}:${base}...${head}`,
+      { status, total_commits: commits.length, commits: commits.map((sha) => ({ sha })) });
+  }
+
+  addBranch(owner, repo, branch) {
+    this.branches.add(`${repoKey(owner, repo)}:${branch}`);
   }
 
   setFile(owner, repo, ref, path, text) {

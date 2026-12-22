@@ -6,7 +6,7 @@ const {
   releaseFromVersion,
   parseChangelogIssues,
   resolveIssueRef,
-  parseBackportSource,
+  parseBackportSources,
   parseTrackerComment,
   addDelivery,
   renderTrackerComment,
@@ -145,32 +145,63 @@ describe('resolveIssueRef', () => {
   });
 });
 
-describe('parseBackportSource', () => {
+describe('parseBackportSources', () => {
   const home = { owner: 'Graylog2', repo: 'graylog2-server' };
+  const sources = (body) => parseBackportSources(body, home);
 
   it('reads the original PR number from the backport bot\'s body', () => {
-    assert.equal(parseBackportSource('Note: This is a backport of #28721 to `7.2`.\nOriginal author: @x', home), 28721);
+    assert.deepEqual(sources('Note: This is a backport of #28721 to `7.2`.\nOriginal author: @x'), [28721]);
+  });
+
+  it('reads every PR the backport bot names', () => {
+    assert.deepEqual(sources('Note: This is a backport of #28313 and #28343 to `7.2`.'), [28313, 28343]);
+  });
+
+  it('accepts Markdown and any case around the note', () => {
+    assert.deepEqual(sources('**Note:** This is a backport of #15830 to `7.2`.'), [15830]);
+    assert.deepEqual(sources('NOTE: This is a backport of #1 to 7.2'), [1]);
+    assert.deepEqual(sources('note: this is a backport of #2 to 7.2'), [2]);
   });
 
   it('reads a manual backport that names the PR with its repo', () => {
-    assert.equal(parseBackportSource('Backport of Graylog2/graylog2-server#28700 to the `7.2` branch.', home), 28700);
+    assert.deepEqual(sources('Backport of Graylog2/graylog2-server#28700 to the `7.2` branch.'), [28700]);
   });
 
-  it('reads a manual backport that names the PR by number', () => {
-    assert.equal(parseBackportSource('## Description\nBackport of #28700 to 7.2', home), 28700);
+  it('reads a manual backport that links the PR', () => {
+    assert.deepEqual(sources('Backport of https://github.com/Graylog2/graylog2-server/pull/28700'), [28700]);
+    assert.deepEqual(sources('This is a 7.2 backport of https://github.com/Graylog2/graylog2-server/pull/5 .'), [5]);
+    assert.deepEqual(sources('Note: This is a backport of #https://github.com/Graylog2/graylog2-server/pull/6 to 7.2'), [6]);
   });
 
-  it('refuses a manual backport of a PR in another repo', () => {
-    assert.equal(parseBackportSource('Backport of Graylog2/graylog-plugin-enterprise#1 to 7.2', home), null);
+  it('reads the longer manual forms', () => {
+    assert.deepEqual(sources('**Please note**, this is a backport of https://github.com/Graylog2/graylog2-server/pull/27525 for 7.1'), [27525]);
+    assert.deepEqual(sources('This is a manual backport of #15463 to `7.1`.'), [15463]);
+    assert.deepEqual(sources('NOTE This PR is backport https://github.com/Graylog2/graylog2-server/pull/15377'), [15377]);
+  });
+
+  it('reads the short manual forms', () => {
+    assert.deepEqual(sources('## Description\nBackport of #28700 to 7.2'), [28700]);
+    assert.deepEqual(sources('7.2 backport of #7'), [7]);
+    assert.deepEqual(sources('Backport #8'), [8]);
+    assert.deepEqual(sources('Backporting #9 to 7.1'), [9]);
+  });
+
+  it('refuses a backport of a PR in another repo', () => {
+    assert.deepEqual(sources('Backport of Graylog2/graylog-plugin-enterprise#1 to 7.2'), []);
+    assert.deepEqual(sources('Backport of https://github.com/Graylog2/graylog-plugin-enterprise/pull/1'), []);
+  });
+
+  it('ignores refs after "to", such as an issue named later in the line', () => {
+    assert.deepEqual(sources('Backport of #10 to 7.2 for #11'), [10]);
   });
 
   it('ignores a mention of a backport inside a sentence', () => {
-    assert.equal(parseBackportSource('Cleanup needed after the backport of #9 to 7.1', home), null);
+    assert.deepEqual(sources('Cleanup needed after the backport of #9 to 7.1'), []);
   });
 
-  it('returns null for a normal PR', () => {
-    assert.equal(parseBackportSource('## Description\nFixes #1', home), null);
-    assert.equal(parseBackportSource(null, home), null);
+  it('returns nothing for a normal PR', () => {
+    assert.deepEqual(sources('## Description\nFixes #1'), []);
+    assert.deepEqual(sources(null), []);
   });
 });
 

@@ -5,10 +5,14 @@ const TRACKER_LABEL = 'Delivered in release';
 
 const SNAPSHOT_VERSION_RE = /^(\d+\.\d+\.\d+)-SNAPSHOT$/;
 const RELEASE_LINE_RE = /^- (\d+\.\d+\.\d+): (.+)$/;
-// The backport bot's first line, and the form people use for manual backports.
-// Both are anchored to the start of a line so a passing mention doesn't count.
-const BOT_BACKPORT_RE = /^Note: This is a backport of #(\d+) to\b/m;
-const MANUAL_BACKPORT_RE = /^Backport of (?:([\w.-]+)\/([\w.-]+))?#(\d+)\b/im;
+// A line that starts by saying the PR is a backport: the bot's "Note: This is a
+// backport of #N to", and the manual forms seen in the repos ("Backport of <url>",
+// "7.2 backport of #N", "Backporting #N"). Anchored to the start of a line, after
+// Markdown markers, so a passing mention later in a sentence doesn't count.
+const BACKPORT_LINE_RE = /^[\s>*_]*(?:(?:please )?note[*_]*\s*[:,]?[*_\s]*)?(?:this (?:pr )?is (?:an? )?)?(?:manual )?(?:\d+\.\d+ )?backport(?:ing)?\b(?:\s+of)?(.*)$/im;
+// Refs after " to " name the target branch or something else, not the source.
+const BACKPORT_TARGET_RE = /\sto\s[\s\S]*$/i;
+const BACKPORT_SOURCE_RE = /https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)|(?:([\w.-]+)\/([\w.-]+))?#(\d+)/gi;
 
 const BARE_ISSUE_RE = /^#?(\d+)$/;
 const FULL_ISSUE_RE = /^([\w.-]+)\/([\w.-]+)#(\d+)$/;
@@ -87,20 +91,24 @@ function formatRef({ owner, repo, number }) {
   return `${owner}/${repo}#${number}`;
 }
 
-/** Returns the number of the PR in `home` that `body` says it backports, or null. */
-function parseBackportSource(body, home) {
-  const text = body || '';
-  const bot = text.match(BOT_BACKPORT_RE);
-  if (bot) {
-    return Number(bot[1]);
+/** Returns the numbers of the PRs in `home` that `body` says it backports. */
+function parseBackportSources(body, home) {
+  const line = (body || '').match(BACKPORT_LINE_RE);
+  if (!line) {
+    return [];
   }
-  const manual = text.match(MANUAL_BACKPORT_RE);
-  if (!manual) {
-    return null;
+  const sources = line[1].replace(BACKPORT_TARGET_RE, '');
+  const numbers = [];
+  for (const m of sources.matchAll(BACKPORT_SOURCE_RE)) {
+    const owner = m[1] ?? m[4];
+    const repo = m[2] ?? m[5];
+    const number = Number(m[3] ?? m[6]);
+    const sameRepo = !owner || `${owner}/${repo}`.toLowerCase() === `${home.owner}/${home.repo}`.toLowerCase();
+    if (sameRepo && number > 0 && !numbers.includes(number)) {
+      numbers.push(number);
+    }
   }
-  const [, owner, repo, number] = manual;
-  const sameRepo = !owner || formatRef({ owner, repo, number }).toLowerCase() === formatRef({ ...home, number }).toLowerCase();
-  return sameRepo ? Number(number) : null;
+  return numbers;
 }
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -170,7 +178,7 @@ module.exports = {
   parseChangelogIssues,
   resolveIssueRef,
   formatRef,
-  parseBackportSource,
+  parseBackportSources,
   parseTrackerComment,
   addDelivery,
   renderTrackerComment,
